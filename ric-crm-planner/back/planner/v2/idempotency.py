@@ -65,9 +65,12 @@ def _replay(user, key, fingerprint) -> Response:
     return response
 
 
-def run_idempotent(request, action) -> Response:
+def run_idempotent(request, action, recheck=None) -> Response:
     """Выполняет `action()` один раз на пару (пользователь, `Idempotency-Key`); без заголовка — как есть.
 
+    `recheck` (Г5-05) вызывается перед отправкой сохранённого ответа, после возможного
+    ожидания ключа: перечитывает состояние и права; отказ не возвращает сохранённое
+    тело и не меняет запись идемпотентности.
     Устаревшие ключи удаляются при каждом обращении с заголовком (фоновая очистка — этап Е).
     """
     key = _parse_key(request)
@@ -79,6 +82,8 @@ def run_idempotent(request, action) -> Response:
     with transaction.atomic():
         record = _claim(request.user, key, fingerprint)
         if record is None:
+            if recheck is not None:
+                recheck()
             return _replay(request.user, key, fingerprint)
         response = action()
         record.response_status = response.status_code

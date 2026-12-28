@@ -169,8 +169,17 @@ class BacklogSubtask(BacklogCodeMixin):
     # В v2 даты задачи необязательны.
     start_date = models.DateField(null=True, blank=True)
     end_date = models.DateField(null=True, blank=True)
-    # Переключатель «Канбан» (v2); поведение — этап Г.
+    # Переключатель «Канбан» (v2); размещение — этап Г: столбец и позиция карточки.
     on_kanban = models.BooleanField(default=False)
+    kanban_column = models.ForeignKey(
+        "planner.KanbanColumn",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,  # занятый столбец не удаляется через ORM (Г7 удаляет задачи первым шагом)
+        related_name="cards",
+        db_index=False,  # составной индекс ниже покрывает префикс kanban_column
+    )
+    kanban_position = models.PositiveIntegerField(null=True, blank=True)
     sprint = models.ForeignKey(
         BacklogSprint, null=True, blank=True, on_delete=models.SET_NULL, related_name="subtasks"
     )
@@ -185,7 +194,10 @@ class BacklogSubtask(BacklogCodeMixin):
     class Meta:
         db_table = "CRM_BACKLOG_SUBTASK"
         ordering = ("position", "id")
-        indexes = [models.Index(fields=["team_id", "status"], name="backlog_subtask_team_status")]
+        indexes = [
+            models.Index(fields=["team_id", "status"], name="backlog_subtask_team_status"),
+            models.Index(fields=["kanban_column", "kanban_position", "id"], name="v2_subtask_card_pos"),
+        ]
         constraints = [
             models.CheckConstraint(
                 check=models.Q(end_date__gte=models.F("start_date")),

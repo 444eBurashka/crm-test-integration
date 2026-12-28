@@ -3,6 +3,7 @@
 from django.db import transaction
 from django.http import Http404
 from rest_framework import status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
 from planner.models import BacklogStage, BacklogSubtask, BacklogTask, BacklogWorkItem
@@ -10,10 +11,13 @@ from planner.models import BacklogStage, BacklogSubtask, BacklogTask, BacklogWor
 from . import selectors, services
 from .access import V2Access, get_v2_access
 from .base import V2APIView
-from .filters import parse_tree_filters
+from .filters import parse_board_filters, parse_tree_filters
 from .idempotency import run_idempotent
 from .inputs import (
     BlockInput,
+    ColumnCreateInput,
+    ColumnMoveInput,
+    ColumnUpdateInput,
     MoveInput,
     StageInput,
     TaskInput,
@@ -25,9 +29,21 @@ from .inputs import (
     parse_version,
     require_object,
 )
-from .schema import TREE_FILTERS, VERSION, document
+from .kanban import load_board
+from .schema import (
+    BOARD_RESPONSE,
+    COLUMN_MOVE_RESPONSE,
+    COLUMN_WRITE_RESPONSE,
+    KANBAN_FILTERS,
+    TREE_FILTERS,
+    VERSION,
+    document,
+)
 from .serializers import (
     block_payload,
+    board_payload,
+    column_write_payload,
+    columns_move_payload,
     stage_payload,
     task_detail_payload,
     task_payload,
@@ -99,6 +115,71 @@ class TeamTreeView(V2APIView):
         return Response(tree_payload(stages, access, request.user))
 
 
+# --- доска Канбана ----------------------------------------------------------------
+
+
+@document("get", summary="Доска Канбана команды: столбцы и мини-карточки", params=KANBAN_FILTERS, response=BOARD_RESPONSE)
+class TeamKanbanView(V2APIView):
+    def get(self, request, team_id):
+        access = require_access(request.user, team_id)
+        # Синтаксис фильтров проверяется до инициализации: 400 не создаёт доску (ТЗ Г3 §2).
+        filters = parse_board_filters(request.query_params)
+        snapshot = load_board(access, filters)
+        return Response(board_payload(snapshot, access, request.user))
+
+
+# --- столбцы доски: настройка (этап Г4, контракт §13.1, §13.3) ----------------------
+
+
+def require_column_manager(request, team_id) -> V2Access:
+    """Доступ к команде и право управления столбцами до разбора тела и идемпотентности:
+    ролевой отказ (403) приоритетнее повтора и валидации (ТЗ Г4 §2, §3.5)."""
+    access = require_access(request.user, team_id)
+    if not access.can_manage_columns:
+        raise PermissionDenied()
+    return access
+
+
+@document("post", summary="Создать столбец доски (последним)", ok=201, body=ColumnCreateInput,
+          idempotent=True, response=COLUMN_WRITE_RESPONSE)
+class ColumnCreateView(V2APIView):
+    def post(self, request, team_id):
+        access = require_column_manager(request, team_id)
+
+        def create():
+            data = parse_input(ColumnCreateInput, request.data, strict=True)
+            column, board_version = services.create_column(access, request.user, data)
+            return Response(column_write_payload(column, board_version), status=status.HTTP_201_CREATED)
+
+        return run_idempotent(request, create)
+
+
+@document("patch", summary="Переименовать или перекрасить столбец", body=ColumnUpdateInput,
+          response=COLUMN_WRITE_RESPONSE)
+class ColumnView(V2APIView):
+    def patch(self, request, team_id, pk):
+        access = require_column_manager(request, team_id)
+        data = parse_input(
+            ColumnUpdateInput, request.data, update=True, strict=True,
+            version_fields=("version", "board_version"),
+        )
+        column, board_version = services.update_column(access, request.user, pk, data)
+        return Response(column_write_payload(column, board_version))
+
+
+@document("post", summary="Переставить столбец доски", body=ColumnMoveInput,
+          response=COLUMN_MOVE_RESPONSE)
+class ColumnMoveView(V2APIView):
+    def post(self, request, team_id, pk):
+        access = require_column_manager(request, team_id)
+        data = parse_input(
+            ColumnMoveInput, request.data, strict=True,
+            required_fields=("position", "version", "board_version"),
+        )
+        columns, board_version = services.move_column(access, request.user, pk, data)
+        return Response(columns_move_payload(columns, board_version))
+
+
 # --- создание --------------------------------------------------------------------
 
 
@@ -129,8 +210,11 @@ class ChildCreateView(V2APIView):
 
         def create():
             data = parse_input(self.input_class, request.data)
-            pk = self.create(access, request.user, parent_id, data)
-            return Response(self.represent(pk, access, request.user), status=status.HTTP_201_CREATED)
+            # Тело 201 собирается в той же транзакции: размещение Г5 уже видно ответу (ТЗ Г5 §3.4).
+            with transaction.atomic():
+                pk = self.create(access, request.user, parent_id, data)
+                body = self.represent(pk, access, request.user)
+            return Response(body, status=status.HTTP_201_CREATED)
 
         return run_idempotent(request, create)
 
@@ -209,8 +293,12 @@ class TaskView(ConflictAwareView):
     def patch(self, request, pk):
         self.resolve(pk, BacklogSubtask)
         data = parse_input(TaskUpdateInput, request.data, update=True)
-        pk = services.update_task(self.access, pk, data)
-        return Response(represent_task(pk, self.access, request.user))
+        # Тело ответа собирается в той же транзакции, пока удерживаются блокировки (ТЗ Г5 §3.4);
+        # права — обновлённый контекст, возвращённый сервисом после блокировок (Г5-07).
+        with transaction.atomic():
+            pk, fresh_access = services.update_task(self.access, request.user, pk, data)
+            body = represent_task(pk, fresh_access, request.user)
+        return Response(body)
 
     def delete(self, request, pk):
         self.resolve(pk, BacklogSubtask)
@@ -223,14 +311,28 @@ class TaskCompleteView(ConflictAwareView):
     represent = staticmethod(represent_task)
 
     def post(self, request, pk):
-        self.resolve(pk, BacklogSubtask)
+        task = self.resolve(pk, BacklogSubtask)
+        # Право проверяется и перед выдачей сохранённого повтора; состояние done и
+        # устаревшая версия в точном повторе не мешают (ТЗ Г5 §3.3).
+        if not self.access.can_complete_task(request.user, task):
+            raise PermissionDenied()
+
+        def recheck():
+            # Перед отправкой сохранённого ответа перечитываем задачу, роль и
+            # исполнителя: отзыв доступа — 404, потеря права — 403 (Г5-05).
+            fresh_task = find(BacklogSubtask, pk)
+            fresh_access = require_access(request.user, fresh_task.team_id)
+            if not fresh_access.can_complete_task(request.user, fresh_task):
+                raise PermissionDenied()
 
         def complete():
             version = parse_input(VersionInput, request.data)["version"]
-            services.complete_task(self.access, request.user, pk, version)
-            return Response(represent_task(pk, self.access, request.user))
+            with transaction.atomic():
+                pk_done, fresh_access = services.complete_task(self.access, request.user, pk, version)
+                body = represent_task(pk_done, fresh_access, request.user)
+            return Response(body)
 
-        return run_idempotent(request, complete)
+        return run_idempotent(request, complete, recheck)
 
 
 class MoveView(ConflictAwareView):
