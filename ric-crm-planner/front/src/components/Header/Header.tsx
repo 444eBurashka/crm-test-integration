@@ -369,6 +369,11 @@ export default function Header() {
                 <MenuOutlined />
               </AppButton>
             </Dropdown>
+            {isActivePath("/planner") && <nav className="planner-shortcuts" aria-label="Разделы CRM">
+              <AppButton aria-current="page" onClick={() => goTo("/planner")}>{HEADER_TEXT.planner}</AppButton>
+              <AppButton onClick={() => goTo("/events")}>Мероприятия</AppButton>
+              <AppButton onClick={() => goTo("/requests")}>{isProjectant ? HEADER_TEXT.myRequests : HEADER_TEXT.requests}</AppButton>
+            </nav>}
           </div>
         ) : (
           <div className="mobile-menu-spacer" aria-hidden />
