@@ -1,0 +1,44 @@
+.backlog-mode { text-align: right; margin: 8px 0; }
+.backlog-mode button, .bv-title, .bv-expand { background: transparent; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; }
+.backlog-mode button { color: #435d9e; font-size: 13px; }
+.bv { min-width: 0; max-width: 100%; color: #242d42; background: white; border-radius: 14px; padding: 16px; }
+.bv-toolbar, .bv-create, .bv-dates, .bv-footer, .bv-work { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.bv-toolbar { margin-bottom: 16px; }
+.bv-toolbar .ant-select { min-width: 136px; max-width: 100%; flex: 1; }
+.bv-toolbar .ant-select:first-child { flex: 2; min-width: 180px; }
+.bv input[type=date], .bv-form input[type=date] { border-radius: 6px; border: 1px solid #d9d9d9; padding: 5px 10px; font: inherit; height: 32px; min-width: 0; background: white; }
+.bv-scroll { overflow: auto; max-height: 65vh; }
+.bv table { width: 100%; min-width: 970px; border-spacing: 0; font-size: 14px; text-align: left; }
+.bv th, .bv td { padding: 8px; border-bottom: 1px solid #e6eaf2; }
+.bv th { position: sticky; top: 0; background: #eef1fa; color: #505d76; font-size: 13px; z-index: 1; }
+.bv th:first-child { width: 30%; }
+.bv th:last-child { min-width: 85px; }
+.bv-stages { background: #f4f6fd; font-weight: 600; }
+.bv-blocks .bv-title { font-weight: 600; }
+.bv-title { overflow-wrap: anywhere; max-width: calc(100% - 24px); text-align: left; vertical-align: middle; }
+.bv-title:hover, .backlog-mode button:hover { text-decoration: underline; }
+.bv-expand { width: 22px; font-size: 18px; }
+.bv small { display: block; color: #66738b; font-size: 12px; margin-left: 22px; overflow-wrap: anywhere; }
+.bv-status { display: inline-block; font-size: 12px; font-weight: 500; background: #edf2ff; color: #385193; border-radius: 12px; padding: 4px 10px; }
+.bv-status.completed { color: #126045; background: #e0f6ea; }
+.bv-status.in_progress { color: #81500a; background: #fff1d2; }
+.bv-create { padding: 8px 0; }
+.bv-create .ant-input, .bv-work .ant-input, .bv-work .ant-checkbox-wrapper { flex: 1; min-width: 110px; overflow-wrap: anywhere; }
+.bv-form, .bv-form > label, .bv-dates label { display: grid; gap: 6px; }
+.bv-form { gap: 14px; padding: 12px 0; }
+.bv-dates label { flex: 1; }
+.bv-footer { justify-content: flex-end; }
+@media (max-width: 640px) {
+  .bv { padding: 8px; margin-bottom: 125px; }
+  .bv-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bv-toolbar .ant-select:first-child, .bv-toolbar .ant-select:last-child { grid-column: 1 / -1; }
+  .bv-toolbar .ant-select, .bv-toolbar input[type=date] { min-width: 0; width: 100%; box-sizing: border-box; }
+  .bv-create { max-width: min(300px, 70vw); }
+  .bv-create .ant-btn { padding-inline: 8px; }
+  .bv-toolbar .ant-select:first-child, .bv-create .ant-input { flex-basis: 100%; }
+  .bv input[type=date] { flex: 1; }
+  .bv-scroll { max-height: 58vh; }
+  .bv-work .ant-checkbox-wrapper { flex-basis: 100%; }
+}
+.bv .bv-target td { box-shadow: inset 0 2px #436eea; background: #e4edff; }
+.bv [draggable=true] { cursor: grab; }

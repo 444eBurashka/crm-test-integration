@@ -1,3 +1,4 @@
+import BacklogV2 from "../backlogV2/BacklogV2";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Modal as AntModal } from "antd";
 import {
@@ -88,6 +89,7 @@ export default function PlannerPage() {
   const syncedProjectCuratorKeyRef = useRef<Set<string>>(new Set());
   const plannerSocketRef = useRef<WebSocket | null>(null);
 
+  const [classicBacklog, setClassicBacklog] = useState(false);
   const [tab, setTab] = useState<PlannerTab>(() => {
     const raw = localStorage.getItem("planner_tab_v1");
     if (
@@ -1628,6 +1630,22 @@ export default function PlannerPage() {
       )}
 
       {!studentWaitingForConfirmedTeam && tab === "backlog" && (
+        <div className="backlog-mode">
+          <button type="button" onClick={() => setClassicBacklog(!classicBacklog)}>
+            {classicBacklog ? "Открыть новый бэклог" : "Открыть прежний бэклог"}
+          </button>
+        </div>
+      )}
+      {!studentWaitingForConfirmedTeam && tab === "backlog" && !classicBacklog && (
+        <BacklogV2
+          key={activeTeamId}
+          team={activeTeam?.id}
+          teams={visibleTeams.map(t => ({ value: Number(t.id), label: t.name }))}
+          members={activeTeamMembers.map(id => ({ value: Number(id), label: displayAssigneeLabel(Number(id)) }))}
+          onTeam={id => setTeamFilter(String(id))}
+        />
+      )}
+      {!studentWaitingForConfirmedTeam && tab === "backlog" && classicBacklog && (
         <BacklogTab
           activeTeamName={activeTeam?.name || ""}
           parentTitle={parentTitle}

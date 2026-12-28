@@ -78,7 +78,7 @@ function transformSpecial(obj: unknown): unknown {
   return res;
 }
 
-async function parseResponse(res: Response): Promise<unknown> {
+async function parseResponse(res: Response, raw = false): Promise<unknown> {
   const text = await res.text();
   let data: unknown;
   try {
@@ -86,7 +86,7 @@ async function parseResponse(res: Response): Promise<unknown> {
   } catch {
     return text;
   }
-  return transformSpecial(data);
+  return raw ? data : transformSpecial(data);
 }
 
 let refreshingPromise: Promise<boolean> | null = null;
@@ -120,7 +120,7 @@ async function doRefresh(): Promise<boolean> {
 
 type RequestOptions = Omit<RequestInit, "body"> & { body?: RequestBody };
 
-async function request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
+async function request<T = unknown>(path: string, options: RequestOptions = {}, raw = false): Promise<T> {
   if (USE_MOCK) throw new Error("client.request: called in mock mode (switch to backend in AuthContext).");
 
   const url = API_BASE + path;
@@ -175,7 +175,7 @@ async function request<T = unknown>(path: string, options: RequestOptions = {}):
     }
   }
 
-  const data = await parseResponse(res);
+  const data = await parseResponse(res, raw);
   if (!res.ok) {
     const err = data || { message: res.statusText || "Request failed" };
     throw err;
