@@ -1,3 +1,4 @@
+import PlannerBar from "../backlogV2/PlannerBar";
 import BacklogV2 from "../backlogV2/BacklogV2";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Modal as AntModal } from "antd";
@@ -1484,11 +1485,24 @@ export default function PlannerPage() {
 
   return (
     <div className="page planner-page">
-      <PlannerTabs
-        tab={tab}
-        onChange={setTab}
-        onOpenAutomation={isOrganizer ? openPlannerAutomation : undefined}
-      />
+      {!studentWaitingForConfirmedTeam && tab === "backlog" ? (
+        <PlannerBar
+          team={activeTeam?.id}
+          options={visibleTeams.map(t => {
+            const project = resolveTeamProjectId(t);
+            return { value: t.id, label: t.name, project: project || 0,
+              projectName: project ? projectTitleById[project] || "Проект #" + project : "Без проекта" };
+          })}
+          select={id => setTeamFilter(String(id))}
+          tab={tab} change={setTab} classic={classicBacklog}
+          toggle={() => setClassicBacklog(!classicBacklog)}
+          settings={isOrganizer ? openPlannerAutomation : undefined}
+          curator={activeTeam?.curatorId ? displayNameForUserId(activeTeam.curatorId) : undefined}
+          members={activeTeamMembers.map(id => displayNameForUserId(Number(id)))}
+        />
+      ) : (
+        <PlannerTabs tab={tab} onChange={setTab} onOpenAutomation={isOrganizer ? openPlannerAutomation : undefined} />
+      )}
 
       {studentWaitingForConfirmedTeam && (
         <div className="planner-card planner-access-note">
@@ -1629,20 +1643,12 @@ export default function PlannerPage() {
         />
       )}
 
-      {!studentWaitingForConfirmedTeam && tab === "backlog" && (
-        <div className="backlog-mode">
-          <button type="button" onClick={() => setClassicBacklog(!classicBacklog)}>
-            {classicBacklog ? "Открыть новый бэклог" : "Открыть прежний бэклог"}
-          </button>
-        </div>
-      )}
       {!studentWaitingForConfirmedTeam && tab === "backlog" && !classicBacklog && (
         <BacklogV2
           key={activeTeamId}
           team={activeTeam?.id}
-          teams={visibleTeams.map(t => ({ value: Number(t.id), label: t.name }))}
-          members={activeTeamMembers.map(id => ({ value: Number(id), label: displayAssigneeLabel(Number(id)) }))}
-          onTeam={id => setTeamFilter(String(id))}
+          members={activeTeamMembers.map(id => ({ value: Number(id), label: displayNameForUserId(Number(id)) }))}
+          teamName={activeTeam?.name || ""}
         />
       )}
       {!studentWaitingForConfirmedTeam && tab === "backlog" && classicBacklog && (
