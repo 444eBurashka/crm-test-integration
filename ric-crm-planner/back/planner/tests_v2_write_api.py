@@ -3,12 +3,19 @@
 from datetime import date
 
 from planner.backlog_test_utils import OTHER_TEAM_ID, TEAM_ID
-from planner.models import BacklogStage, BacklogSubtask, BacklogTask, BacklogWorkItem
+from planner.models import (
+    BacklogStage,
+    BacklogSubtask,
+    BacklogTask,
+    BacklogWorkItem,
+    KanbanColumn,
+)
 from planner.tests_v2_read_api import BASE, V2ReadTestBase
 
 TASK_KEYS = {
     "id", "team_id", "block_id", "version", "position", "title", "description", "executor", "start_date",
-    "end_date", "on_kanban", "status", "work_items_done", "work_items_total", "permissions",
+    "end_date", "on_kanban", "column_id", "kanban_position", "status", "work_items_done", "work_items_total",
+    "permissions",
 }
 WORK_KEYS = {"id", "task_id", "version", "title", "is_done", "position"}
 
@@ -203,7 +210,10 @@ class UpdateTests(V2WriteTestBase):
             (response.data["title"], response.data["on_kanban"], response.data["end_date"]),
             ("Форма (v2)", True, "2026-11-12"),
         )
-        self.assertEqual(response.data["status"]["type"], "new")
+        # Г5: включение из PATCH ставит задачу в конец «Запланировано».
+        planned = KanbanColumn.objects.get(board__team_id=TEAM_ID, system_key="planned")
+        self.assertEqual(response.data["status"]["type"], "column")
+        self.assertEqual((response.data["column_id"], response.data["kanban_position"]), (planned.id, 0))
         self.assertEqual(response.data["start_date"], "2026-11-03")
 
     def test_status_is_not_changed_by_patch(self):
@@ -408,12 +418,14 @@ class CompleteTaskTests(V2WriteTestBase):
         self.assertError(response, 409, "version_conflict")
         self.assertEqual(response.data["current"]["version"], 1)
 
-    def test_repeated_complete_does_not_bump_version(self):
+    def test_repeated_complete_is_invalid_state(self):
+        # Контракт §13.3: повторное завершение как новое действие — 409 invalid_state
+        # (сохранённый повтор доставки — через Idempotency-Key, тесты идемпотентности).
         self.post(self.path, {"version": 1}, user=self.member2)
 
         response = self.post(self.path, {"version": 2}, user=self.member2)
 
-        self.assertEqual((response.status_code, response.data["version"]), (200, 2))
+        self.assertEqual((response.status_code, response.data["code"]), (409, "invalid_state"))
 
     def test_foreign_task_is_404(self):
         other = self.make_subtask(self.make_task(self.make_stage(team_id=OTHER_TEAM_ID)))

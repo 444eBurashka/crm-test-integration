@@ -5,8 +5,10 @@
 
 Используется TransactionTestCase: consumer ходит в БД через
 database_sync_to_async, а он закрывает «старые» соединения, что ломает
-транзакцию обычного TestCase. serialized_rollback=True возвращает данные
-миграций (статусы и т.п.) для тестов, которые запустятся после этих.
+транзакцию обычного TestCase. serialized_rollback здесь не используется:
+данных из миграций тестам не нужно, а штатный flush после миграционных
+тестов Канбана воссоздаёт записи django_content_type, и восстановление
+снимка падало на дубле ключа (см. R12 в doc/REFACTOR_SPEC.md).
 """
 
 from asgiref.sync import sync_to_async
@@ -27,8 +29,6 @@ RECEIVE_TIMEOUT_SECONDS = 2
 
 
 class PlannerTeamDeskWebSocketTests(TransactionTestCase):
-    serialized_rollback = True
-
     def make_user(self, slug):
         email = f"ws-{slug}@example.test"
         return get_user_model().objects.create_user(

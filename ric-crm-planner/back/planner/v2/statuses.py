@@ -9,6 +9,7 @@ from planner.backlog.statuses import BacklogStatus
 NEW = "new"
 IN_PROGRESS = "in_progress"
 COMPLETED = "completed"
+COLUMN = "column"  # незавершённая задача, стоящая в валидном столбце своей доски (этап Г)
 
 TASK_TITLES = {NEW: "Новая задача", COMPLETED: "Завершена"}
 GROUP_TITLES = {NEW: "Новый", IN_PROGRESS: "В работе", COMPLETED: "Завершён"}
@@ -28,6 +29,26 @@ def task_progress(db_status: str) -> Progress:
 def task_status(db_status: str) -> dict:
     kind = COMPLETED if task_progress(db_status) is Progress.COMPLETED else NEW
     return {"type": kind, "column_id": None, "title": TASK_TITLES[kind]}
+
+
+def task_projection(task) -> tuple[Progress, dict]:
+    """Единая проекция статуса задачи (ТЗ Г3 §5, контракт §13.4): одна и та же
+    проекция в дереве, деталях задачи и на доске.
+
+    Завершённость имеет приоритет: `done` → completed без столбца. Незавершённая
+    задача считается на доске только при активном флаге и валидном размещении в
+    столбце своей команды; переходные состояния до Г5 (флаг без назначения,
+    ссылка на чужую доску, `on_kanban: false` с ещё сохранённым столбцом) дают
+    «новую» задачу — чужой столбец не раскрывается. «Запланировано» — неначатая,
+    прочие столбцы — начатая. GET не исправляет флаг, размещение и статус в БД.
+    """
+    if task.status == BacklogStatus.DONE:
+        return Progress.COMPLETED, task_status(task.status)
+    column = getattr(task, "kanban_column", None)
+    if task.on_kanban and column is not None and column.board.team_id == task.team_id:
+        progress = Progress.NOT_STARTED if column.system_key == "planned" else Progress.STARTED
+        return progress, {"type": COLUMN, "column_id": column.id, "title": column.title}
+    return Progress.NOT_STARTED, task_status(task.status)
 
 
 def _group(kind: str) -> tuple[str, str]:

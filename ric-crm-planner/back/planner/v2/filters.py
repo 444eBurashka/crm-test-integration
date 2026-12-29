@@ -18,17 +18,26 @@ class TreeFilters:
     date_from: date | None = None
     date_to: date | None = None
     on_kanban: bool | None = None
+    column_ids: frozenset[int] = field(default_factory=frozenset)
 
     @property
     def is_empty(self) -> bool:
-        return not (self.statuses or self.executor_ids or self.date_from or self.date_to or self.on_kanban is not None)
+        return not (
+            self.statuses or self.executor_ids or self.date_from or self.date_to
+            or self.on_kanban is not None or self.column_ids
+        )
 
-    def matches(self, status_type: str, executor_id: int | None, start: date | None, end: date | None, on_kanban: bool) -> bool:
+    def matches(
+        self, status_type: str, executor_id: int | None, start: date | None, end: date | None,
+        on_kanban: bool, column_id: int | None = None,
+    ) -> bool:
         if self.statuses and status_type not in self.statuses:
             return False
         if self.executor_ids and executor_id not in self.executor_ids:
             return False
         if self.on_kanban is not None and on_kanban is not self.on_kanban:
+            return False
+        if self.column_ids and column_id not in self.column_ids:
             return False
         return self._overlaps(start, end)
 
@@ -63,6 +72,14 @@ def _executors(params, errors) -> frozenset[int]:
         return frozenset()
 
 
+def _ids(params, name, errors) -> frozenset[int]:
+    try:
+        return frozenset(int(item) for item in _csv(params, name))
+    except ValueError:
+        errors[name] = ["Ожидаются числовые идентификаторы через запятую"]
+        return frozenset()
+
+
 def _date(params, name, errors) -> date | None:
     raw = (params.get(name) or "").strip()
     if not raw:
@@ -92,6 +109,28 @@ def parse_tree_filters(params) -> TreeFilters:
         date_from=_date(params, "date_from", errors),
         date_to=_date(params, "date_to", errors),
         on_kanban=_on_kanban(params, errors),
+        column_ids=_ids(params, "column_id", errors),
+    )
+    if filters.date_from and filters.date_to and filters.date_to < filters.date_from:
+        errors["date_to"] = ["Конец диапазона раньше начала"]
+    if errors:
+        raise ValidationError(errors)
+    return filters
+
+
+def parse_board_filters(params) -> TreeFilters:
+    """Фильтры доски Канбана (контракт §13.2): executor, column_id, date_from, date_to.
+
+    Синтаксис проверяется до инициализации доски: неверный запрос даёт 400 и не
+    создаёт строк. `status` и `on_kanban` на доске не действуют: парсер их не
+    читает — лишний параметр игнорируется, как и неизвестные для дерева.
+    """
+    errors: dict[str, list[str]] = {}
+    filters = TreeFilters(
+        executor_ids=_executors(params, errors),
+        date_from=_date(params, "date_from", errors),
+        date_to=_date(params, "date_to", errors),
+        column_ids=_ids(params, "column_id", errors),
     )
     if filters.date_from and filters.date_to and filters.date_to < filters.date_from:
         errors["date_to"] = ["Конец диапазона раньше начала"]

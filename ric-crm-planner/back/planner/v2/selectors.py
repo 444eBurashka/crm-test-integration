@@ -8,7 +8,7 @@ from django.db.models import Count, Q
 from planner.models import BacklogStage, BacklogSubtask, BacklogTask, BacklogWorkItem
 
 from .filters import TreeFilters
-from .statuses import Progress, block_status, combine_dates, stage_status, task_progress, task_status
+from .statuses import COLUMN, Progress, block_status, combine_dates, stage_status, task_projection
 
 
 @dataclass(frozen=True)
@@ -16,6 +16,7 @@ class TaskNode:
     obj: BacklogSubtask
     status: dict
     progress: Progress
+    kanban_position: int | None  # позиция карточки; None вне валидного размещения (контракт §4, ТЗ Г3 §5)
     work_items_done: int
     work_items_total: int
 
@@ -40,10 +41,28 @@ class StageNode:
     end_date: object
 
 
+@dataclass(frozen=True)
+class BoardColumn:
+    """Столбец доски с карточками после фильтров и фактической занятостью (ТЗ Г3 §2)."""
+
+    obj: object  # KanbanColumn
+    tasks: tuple[TaskNode, ...]  # видимые карточки в порядке (kanban_position, id)
+    can_delete: bool  # по правилам Г1, занятость — без учёта фильтров
+
+
+@dataclass(frozen=True)
+class BoardSnapshot:
+    team_id: int
+    version: int  # board_version
+    columns: tuple[BoardColumn, ...]
+
+
 def task_queryset():
     # order_by явный: при агрегации (GROUP BY) Django не применяет Meta.ordering, и PostgreSQL вернёт любой порядок.
+    # Размещение на доске предзагружается вместе с доской: проекция статуса (ТЗ Г3 §5)
+    # проверяет принадлежность столбца команде задачи без дополнительных запросов.
     return (
-        BacklogSubtask.objects.select_related("executor__crm_profile")
+        BacklogSubtask.objects.select_related("executor__crm_profile", "kanban_column__board")
         .annotate(
             work_items_total=Count("work_items"),
             work_items_done=Count("work_items", filter=Q(work_items__is_done=True)),
@@ -53,10 +72,14 @@ def task_queryset():
 
 
 def build_task_node(task: BacklogSubtask) -> TaskNode:
+    progress, status = task_projection(task)
     return TaskNode(
         obj=task,
-        status=task_status(task.status),
-        progress=task_progress(task.status),
+        status=status,
+        progress=progress,
+        # Значение из той же проекции: позиция физического размещения раскрывается,
+        # только если проекция подтвердила валидность столбца (иначе null, ТЗ Г3 §5).
+        kanban_position=task.kanban_position if status["type"] == COLUMN else None,
         work_items_done=task.work_items_done,
         work_items_total=task.work_items_total,
     )
@@ -111,7 +134,10 @@ def apply_filters(stages: list[StageNode], filters: TreeFilters) -> list[StageNo
 
     def keep(node: TaskNode) -> bool:
         task = node.obj
-        return filters.matches(node.status["type"], task.executor_id, task.start_date, task.end_date, task.on_kanban)
+        return filters.matches(
+            node.status["type"], task.executor_id, task.start_date, task.end_date, task.on_kanban,
+            node.status["column_id"],
+        )
 
     result = []
     for stage in stages:

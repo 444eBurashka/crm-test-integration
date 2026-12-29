@@ -59,8 +59,8 @@ class TreeShapeTests(V2ReadTestBase):
         self.assertEqual(
             set(task),
             {"id", "team_id", "block_id", "version", "position", "title", "description", "executor",
-             "start_date", "end_date", "on_kanban", "status", "work_items_done", "work_items_total",
-             "permissions"},
+             "start_date", "end_date", "on_kanban", "column_id", "kanban_position", "status",
+             "work_items_done", "work_items_total", "permissions"},
         )
         self.assertEqual((stage["id"], block["id"], task["id"]), (self.stage.id, self.block.id, self.task.id))
         self.assertEqual(block["stage_id"], self.stage.id)
