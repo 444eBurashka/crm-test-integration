@@ -5,11 +5,12 @@
 """
 
 from django.db import IntegrityError, connection, transaction
-from django.db.models import F, Q
+from django.db.models import Count, F, Q
 from django.http import Http404
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 
+from planner import kanban_sync
 from planner.backlog.services import _apply_simple_fields, _check_date_order, _locked, _next_position, _team_member
 from planner.models import (
     BacklogStage,
@@ -20,10 +21,10 @@ from planner.models import (
     KanbanColumn,
 )
 
-from . import selectors
-from .access import PROTECTED_COLUMN, KanbanColumnRef, V2Access, get_v2_access
+from . import inputs, selectors
+from .access import FORBIDDEN, NOT_FOUND, PROTECTED_COLUMN, KanbanColumnRef, V2Access, get_v2_access
 from .errors import V2Error
-from .serializers import column_metadata
+from .serializers import column_metadata, work_item_payload
 from .statuses import COMPLETED
 
 DONE = "done"  # BacklogStatus.DONE в БД; v2 отдаёт его как completed
@@ -155,13 +156,25 @@ def create_task(access: V2Access, user, block_id: int, data) -> int:
 @transaction.atomic
 def create_work_item(access: V2Access, user, task_id: int, data) -> int:
     _need(access.can_create)
+    # Состав работ карточки — часть сверяемого состава её столбца (ТЗ Г7 §2):
+    # столбец захватывается до задачи, чтобы не создать цикл с путём доски.
+    pre = BacklogSubtask.objects.filter(pk=task_id).first()
+    if pre is None:
+        raise Http404
+    column = kanban_sync.lock_column_for_composition(pre.team_id, pre.kanban_column_id)
     task = _lock(BacklogSubtask, task_id)
+    if (task.kanban_column_id or None) != (column.pk if column is not None else None):
+        # Задачу перенесли на доску или сняли с неё между чтением и захватом:
+        # безопасный отказ без частичных записей (паттерн Г5-07).
+        raise VersionConflict(task)
     work = BacklogWorkItem.objects.create(
         subtask=task,
         title=data["title"],
         position=_next_position(BacklogWorkItem.objects.filter(subtask=task)),
         created_by=user,
     )
+    if column is not None:
+        kanban_sync.bump_membership(column)
     return work.pk
 
 
@@ -350,7 +363,32 @@ def delete_task(access: V2Access, user, task_id: int, version: int):
 
 @transaction.atomic
 def delete_work_item(access: V2Access, user, work_id: int):
-    _delete(access, user, BacklogWorkItem, work_id, None)
+    pre = BacklogWorkItem.objects.select_related("subtask").filter(pk=work_id).first()
+    if pre is None:
+        raise Http404
+    # Состав работ карточки — часть сверяемого состава её столбца (ТЗ Г7 §2).
+    # Порядок захвата — как на пути доски: столбец → задача → работа.
+    column = kanban_sync.lock_column_for_composition(pre.subtask.team_id, pre.subtask.kanban_column_id)
+    task = _lock(BacklogSubtask, pre.subtask_id)
+    if task.team_id != access.team_id:
+        # Совпадение id с работой другой команды (повреждённая ссылка): чужие
+        # данные не отличаем от отсутствующих и ничего не раскрываем (Г7-ревью №1).
+        raise Http404
+    work = _lock(BacklogWorkItem, work_id)
+    _need(access.can_delete(user, work))
+    if work.subtask_id != task.pk or (task.kanban_column_id or None) != (
+        column.pk if column is not None else None
+    ):
+        # Размещение изменилось между чтением и захватом: безопасный отказ до
+        # записи. `current` — данные только запрошенной работы, снятые здесь же
+        # под блокировками; совпадение id с работой другой команды ничего не
+        # раскрывает, отсутствие работы не даёт 500 (Г7-ревью №1).
+        conflict = VersionConflict(work)
+        conflict.extra = {"current": work_item_payload(work)}
+        raise conflict
+    work.delete()
+    if column is not None:
+        kanban_sync.bump_membership(column)
 
 
 # --- перенос --------------------------------------------------------------------
@@ -418,11 +456,12 @@ def move_task(access: V2Access, task_id: int, data) -> list[dict]:
         raise Http404  # блок-цель удалили между чтением и блокировкой
     # Весь набор затронутых задач (старый и целевой блоки) захватывается одним
     # запросом по PK до изменения любой из них — единый порядок с канбан-путём (Г5-06).
-    affected = list(
-        BacklogSubtask.objects.select_for_update()
-        .filter(Q(task_id=current.task_id) | Q(task_id=target.pk))
-        .order_by("pk")
-    )
+    # Захват только своих строк (`of=("self",)` внутри `_capture_tasks`): JOIN-блокировка
+    # строк столбцов здесь дала бы цикл с канбан-переносом карточки — он держит столбцы
+    # (`_lock_columns`, FOR NO KEY UPDATE) и ждёт родительский блок, а этот путь держит
+    # блоки (Г6-ревью №1). FK-проверка на COMMIT берёт KEY SHARE на строку родительского
+    # блока — она уже удерживается этой же транзакцией, цикла нет.
+    affected = _capture_tasks(Q(task_id=current.task_id) | Q(task_id=target.pk))
     task = next((item for item in affected if item.pk == task_id), None)
     if task is None:
         # Задача вышла из ранее выбранного набора строк: её успели перенести или удалить.
@@ -686,7 +725,14 @@ def _enable_placement(
 
 
 def _lock_columns(board: KanbanBoard) -> list[KanbanColumn]:
-    return list(board.columns.select_for_update().order_by("pk"))
+    # (Г6-фикс №1) no_key=True -> FOR NO KEY UPDATE: режим несовместим с
+    # конкурентными FOR UPDATE/NO KEY UPDATE (сериализация изменений столбцов
+    # сохраняется), но совместим с FOR KEY SHARE, который PostgreSQL берёт на
+    # строку столбца при FK-проверке kanban_column_id (на COMMIT и при UPDATE
+    # ссылки). Ровно этот KEY SHARE на COMMIT move_task дал цикл с FOR UPDATE:
+    # move_card держал столбцы и ждал родительский блок, move_task держал блоки
+    # и ждал KEY SHARE столбца.
+    return list(board.columns.select_for_update(no_key=True).order_by("pk"))
 
 
 def _recheck_role(access: V2Access, user) -> V2Access:
@@ -703,8 +749,8 @@ def _recheck_role(access: V2Access, user) -> V2Access:
     return fresh
 
 
-def _column_ref(access: V2Access, column: KanbanColumn) -> KanbanColumnRef:
-    return KanbanColumnRef(team_id=access.team_id, system_key=column.system_key)
+def _column_ref(access: V2Access, column: KanbanColumn, has_tasks: bool | None = None) -> KanbanColumnRef:
+    return KanbanColumnRef(team_id=access.team_id, system_key=column.system_key, has_tasks=has_tasks)
 
 
 def _bump_board(board: KanbanBoard) -> None:
@@ -834,3 +880,352 @@ def move_column(access: V2Access, user, column_id: int, data) -> tuple[list[Kanb
     if moved:
         _bump_board(board)
     return peers, board.version
+
+
+# --- Канбан: удаление столбца (этап Г7, ТЗ §1–2) ------------------------------------
+#
+# Порядок отказов записи: 401 → 404 (доступ/чужой id) → 403 → 409 protected_column →
+# 409 column_contents_changed → 409 version_conflict → 409 confirmation_required.
+# Конфликт состава проверяется после прав и до повторного подтверждения (ТЗ Г7 §1).
+# Порядок блокировок — общий с Г5–Г6: доска → столбцы по PK → родительские блоки →
+# задачи по PK → работы (удаление каскадом).
+
+
+def column_deletion_preview(access: V2Access, user, column_id: int) -> dict:
+    """Предпросмотр удаления столбца (ТЗ Г7 §1; контракт §13.5.1).
+
+    Полный состав без фильтров: только задачи команды (повреждённые ссылки
+    чужих задач не раскрываются и не считаются). Право — тем же правилом, что
+    удаление: `can_delete` отражает и запрет системного столбца, и запрет
+    куратора на непустой столбец."""
+    # Версии и счётчики — из согласованного снимка (Г7-ревью №5): строка
+    # столбца берётся под блокировкой (состав изменить нельзя — все мутации
+    # берут тот же замок), состав задач и работ считается одним запросом.
+    with transaction.atomic():
+        column = (
+            KanbanColumn.objects.select_for_update(no_key=True)
+            .select_related("board")
+            .filter(pk=column_id)
+            .first()
+        )
+        if column is None or column.board.team_id != access.team_id:
+            raise Http404  # чужой столбец не отличаем от несуществующего
+        annotated = BacklogSubtask.objects.filter(kanban_column=column).annotate(
+            work_total=Count("work_items")
+        )
+        task_count = sum(1 for row in annotated if row.team_id == access.team_id)
+        work_count = sum(row.work_total for row in annotated if row.team_id == access.team_id)
+        blocked_by_foreign = any(row.team_id != access.team_id for row in annotated)
+    rejection = access.column_delete_rejection(
+        _column_ref(access, column, has_tasks=task_count > 0)
+    )
+    return {
+        "column_id": column.pk,
+        "version": column.version,
+        "membership_version": column.membership_version,
+        "task_count": task_count,
+        "work_count": work_count,
+        "can_delete": rejection is None and not blocked_by_foreign,
+    }
+
+
+def _contents_current(column: KanbanColumn, task_count: int, work_count: int) -> dict:
+    return {
+        "column_id": column.pk,
+        "task_count": task_count,
+        "work_count": work_count,
+        "membership_version": column.membership_version,
+        "version": column.version,
+    }
+
+
+@transaction.atomic
+def delete_column(access: V2Access, user, column_id: int, query_params) -> dict:
+    """Удаление пользовательского столбца (ТЗ Г7 §2; контракт §13.5). Возвращает
+    `{deleted_column_id, deleted_tasks, deleted_work_items, board_version}`;
+    ответ строится из фактического результата той же транзакции."""
+    _need(access.can_manage_columns)  # 403 раньше разбора query-параметров (ТЗ Г7 §1)
+    data = inputs.parse_column_delete_query(query_params)
+    pre = KanbanColumn.objects.select_related("board").filter(pk=column_id).first()
+    if pre is None or pre.board.team_id != access.team_id:
+        raise Http404  # чужой столбец не отличаем от несуществующего
+    board, columns = _board_columns(access, create=False)
+    if board is None:
+        raise Http404
+    column = next((item for item in columns if item.pk == column_id), None)
+    if column is None:
+        raise Http404  # столбец удалили между чтением и блокировкой
+    access = _recheck_role(access, user)
+    task_count = BacklogSubtask.objects.filter(kanban_column=column, team_id=access.team_id).count()
+    work_count = BacklogWorkItem.objects.filter(
+        subtask__kanban_column=column, subtask__team_id=access.team_id
+    ).count()
+    rejection = access.column_delete_rejection(
+        _column_ref(access, column, has_tasks=task_count > 0)
+    )
+    if rejection == NOT_FOUND:
+        raise Http404
+    if rejection == FORBIDDEN:
+        raise PermissionDenied()
+    if rejection == PROTECTED_COLUMN:
+        raise V2Error(PROTECTED_COLUMN, "Системный столбец нельзя удалить")
+    _lock_blocks(
+        set(BacklogSubtask.objects.filter(kanban_column=column, team_id=access.team_id)
+            .values_list("task_id", flat=True))
+    )
+    rows = _capture_tasks(Q(kanban_column_id=column.pk, team_id=access.team_id))
+    # Повреждённая ссылка задачи другой команды мешает удалению (PROTECT):
+    # проверяется под блокировками, вся операция отклоняется без раскрытия
+    # чужих данных (ТЗ Г7 §2). До захвата проверка не спасает: чужая строка
+    # может появиться в ожидании и превратить отказ в IntegrityError.
+    if BacklogSubtask.objects.filter(kanban_column=column).exclude(team_id=access.team_id).exists():
+        raise V2Error("invalid_state", "Столбец нельзя удалить сейчас")
+    # Повторная проверка доступа, права и состава после захвата блоков и задач,
+    # перед первой записью (Г7-ревью №2; §13.6 «перечитать доступ… после ожидания»):
+    # полный отзыв доступа — 404, понижение до куратора непустого столбца — 403,
+    # конкурентное изменение состава — column_contents_changed / version_conflict.
+    access = _recheck_role(access, user)
+    # Версии и счётчики — из согласованного снимка, захваченного под
+    # блокировками (Г7-ревью №5): отдельные запросы между чтениями могли бы
+    # увидеть состав, рассинхронизированный с захваченными строками.
+    task_count = len(rows)
+    work_count = BacklogWorkItem.objects.filter(subtask__in=rows).count()
+    rejection = access.column_delete_rejection(
+        _column_ref(access, column, has_tasks=task_count > 0)
+    )
+    if rejection == NOT_FOUND:
+        raise Http404
+    if rejection == FORBIDDEN:
+        raise PermissionDenied()
+    if rejection == PROTECTED_COLUMN:
+        raise V2Error(PROTECTED_COLUMN, "Системный столбец нельзя удалить")
+    # Состав проверяется до повторного подтверждения (ТЗ Г7 §1): расхождение
+    # membership_version ловит и замену карточки при равном числе задач, и
+    # изменение числа работ (состав работ включён в проверяемую версию).
+    if data["membership_version"] != column.membership_version:
+        raise V2Error(
+            "column_contents_changed",
+            "Состав столбца изменился. Подтвердите удаление заново.",
+            current=_contents_current(column, task_count, work_count),
+        )
+    if data["version"] != column.version:
+        raise V2Error(
+            "version_conflict",
+            "Объект уже изменён другим пользователем",
+            current={"board_version": board.version, "column": column_metadata(column)},
+        )
+    if task_count and not data["confirm"]:
+        raise V2Error("confirmation_required", "Непустой столбец удаляется вместе с задачами")
+    deleted_work = BacklogWorkItem.objects.filter(subtask__in=rows).count()
+    column_id = column.pk  # после delete() Django обнуляет pk — id нужен для ответа
+    # Оставшиеся столбцы фиксируются до delete(): удалённый экземпляр остаётся
+    # в списке с pk=None, и фильтр по pk его больше не исключает.
+    remaining = sorted(
+        (item for item in columns if item.pk != column_id),
+        key=lambda item: (item.position, item.pk),
+    )
+    BacklogSubtask.objects.filter(pk__in=[row.pk for row in rows]).delete()
+    column.delete()
+    # Уплотнение позиций оставшихся столбцов: версия растёт только у сдвинутых,
+    # версия доски — один раз за операцию (ТЗ Г7 §2). Блоки и этапы сохраняются;
+    # их статусы пересчитываются чтением полного состава (контракт §13.4).
+    for index, item in enumerate(remaining):
+        if item.position != index:
+            item.position, item.version = index, item.version + 1
+            KanbanColumn.objects.filter(pk=item.pk).update(position=index, version=item.version)
+    _bump_board(board)
+    return {
+        "deleted_column_id": column_id,
+        "deleted_tasks": len(rows),
+        "deleted_work_items": deleted_work,
+        "board_version": board.version,
+    }
+
+
+# --- Канбан: перемещение карточек (этап Г6, ТЗ §1–2) --------------------------------
+#
+# Порядок блокировок согласован с Г5 и переносом бэклога:
+# доска → столбцы по PK → родительский блок → задачи по PK (один запрос, сортировка
+# по позиции — после захвата, в памяти). После ожидания: доступ и право → снимок →
+# версии → состояние → позиция.
+
+
+def _card_conflict(task: BacklogSubtask, access: V2Access) -> VersionConflict:
+    """409 `version_conflict` с актуальной задачей и версией доски; контекст прав —
+    перечитанный после блокировок (Г5-07, Г6 §2)."""
+    error = VersionConflict(task)
+    error.access = access
+    return error
+
+
+def _card_order(cards) -> list[BacklogSubtask]:
+    """Порядок столбца: (kanban_position, id), в памяти после захвата строк."""
+    return sorted(
+        cards,
+        key=lambda card: (card.kanban_position if card.kanban_position is not None else -1, card.pk),
+    )
+
+
+def _place_existing_card(card: BacklogSubtask, position: int) -> None:
+    """Сдвиг позиции существующей карточки: версия растёт один раз за операцию."""
+    card.kanban_position = position
+    card.version += 1
+    BacklogSubtask.objects.filter(pk=card.pk).update(
+        kanban_position=position, version=F("version") + 1, updated_at=timezone.now()
+    )
+
+
+def _renumber_cards(cards: list[BacklogSubtask], skip: BacklogSubtask | None = None) -> int | None:
+    """Плотная перенумерация итогового списка; `skip` — переносимая карточка, её позицию
+    возвращаем и записываем отдельно (одна версия за операцию)."""
+    skip_index = None
+    for index, card in enumerate(cards):
+        if card is skip:
+            skip_index = index
+        elif card.kanban_position != index:
+            _place_existing_card(card, index)
+    return skip_index
+
+
+def _place_moved_card(task: BacklogSubtask, column: KanbanColumn, position: int) -> None:
+    """Размещение/перенос самой карточки: одна запись и одно повышение версии."""
+    task.on_kanban = True
+    task.kanban_column = column
+    task.kanban_position = position
+    task.version += 1
+    task.save(update_fields=["on_kanban", "kanban_column", "kanban_position", "version", "updated_at"])
+
+
+@transaction.atomic
+def move_card(
+    access: V2Access, user, task_id: int, data
+) -> tuple[int, V2Access, int, list[tuple[KanbanColumn, list[BacklogSubtask]]]]:
+    """Перемещение карточки (ТЗ Г6). Возвращает (id задачи, свежий доступ, board_version,
+    затронутые столбцы с полным итоговым списком карточек в итоговом порядке); ответ
+    собирается до снятия блокировок. Прямое помещение задачи вне доски без position
+    включает её на доску в конец выбранного столбца через инварианты Г5."""
+    _need(access.can_edit)
+    pre = BacklogSubtask.objects.filter(pk=task_id).first()
+    if pre is None or pre.team_id != access.team_id:
+        raise Http404  # чужая задача не отличается от несуществующей
+    board, columns = _board_columns(access, create=False)
+    if board is None:
+        raise Http404  # без доски нет и целевого столбца команды
+    target = next((column for column in columns if column.pk == data["column_id"]), None)
+    if target is None:
+        raise Http404  # столбец не этой доски: чужая команда или не существует
+    _lock(BacklogTask, pre.task_id)  # сериализует статусы родителя с завершением/удалением
+    source_pre_id = next((column.pk for column in columns if column.pk == pre.kanban_column_id), None)
+    nodes = Q(pk=task_id) | Q(kanban_column_id=target.pk)
+    if source_pre_id is not None and source_pre_id != target.pk:
+        nodes |= Q(kanban_column_id=source_pre_id)
+    rows = _capture_tasks(nodes)
+    task = next((row for row in rows if row.pk == task_id), None)
+    if task is None:
+        # Задача вышла из ранее выбранного набора строк: перечитываем и отдаём конфликт/404.
+        task = BacklogSubtask.objects.select_related("kanban_column__board").filter(pk=task_id).first()
+        if task is None or task.team_id != access.team_id:
+            raise Http404
+        access = _recheck_access(access, user)
+        rejection = access.card_move_rejection(task, _column_ref(access, target))
+        if rejection == NOT_FOUND:
+            raise Http404
+        if rejection == FORBIDDEN:
+            raise PermissionDenied()
+        raise _card_conflict(task, access)
+    # После ожидания блокировок: доступ и право, затем снимок, версии, состояние, позиция.
+    access = _recheck_access(access, user)
+    rejection = access.card_move_rejection(task, _column_ref(access, target))
+    if rejection == NOT_FOUND:
+        raise Http404
+    if rejection == FORBIDDEN:
+        raise PermissionDenied()
+    if rejection is not None:
+        raise V2Error(rejection, "Перенос карточки запрещён")
+    if (task.task_id, task.kanban_column_id, task.on_kanban, task.kanban_position) != (
+        pre.task_id, pre.kanban_column_id, pre.on_kanban, pre.kanban_position
+    ):
+        raise _card_conflict(task, access)
+    if data["version"] != task.version or data["board_version"] != board.version:
+        raise _card_conflict(task, access)
+    if task.status == DONE:
+        raise V2Error("invalid_state", "Завершённую задачу нельзя переместить")
+
+    source = task.kanban_column
+    own_source = source if source is not None and source.board_id == board.pk else None
+    # Валидная карточка — активный флаг и собственный столбец доски; переходные
+    # записи без столбца или с чужой ссылкой карточкой не считаются (ТЗ Г6 §1).
+    # Позиция None у валидной карточки чинится уплотнением при записи.
+    placed = task.on_kanban and own_source is not None
+    position = data.get("position")
+    if position is not None and not placed:
+        raise V2Error("invalid_state", "Карточка не размещена на доске")
+    team_id = board.team_id
+
+    def other_cards(column_id: int) -> list[BacklogSubtask]:
+        """Карточки столбца команды по снимку строк, кроме переносимой (Г5-03: только своя команда)."""
+        return _card_order([
+            row for row in rows
+            if row.pk != task.pk and row.kanban_column_id == column_id and row.team_id == team_id
+        ])
+
+    if own_source is not None and own_source.pk == target.pk:
+        # Тот же столбец: валидная карточка (с позицией или без) либо переходная
+        # запись «флаг выключен, столбец свой». Новый порядок — вставка после извлечения.
+        cards = other_cards(target.pk)
+        if placed and position is not None:
+            if position < 0 or position > len(cards):  # позиция после извлечения карточки
+                raise ValidationError({"position": [f"Ожидается позиция от 0 до {len(cards)}"]})
+            new_order = cards[:position] + [task] + cards[position:]
+        elif placed:
+            # Валидная карточка без позиции: текущий порядок столбца сохраняется.
+            new_order = _card_order(cards + [task])
+        else:
+            # Переходная запись без позиции: в конец столбца, как прямое помещение
+            # (Г6-ревью №2); явная позиция у неё отклонена выше как invalid_state.
+            new_order = cards + [task]
+        if placed and all(card.kanban_position == index for index, card in enumerate(new_order)):
+            return task.pk, access, board.version, [(target, new_order)]
+        task_index = None
+        changed = False
+        entered = not task.on_kanban  # переходная запись входит в состав столбца
+        for index, card in enumerate(new_order):
+            if card is task:
+                task_index = index
+            elif card.kanban_position != index:
+                _place_existing_card(card, index)
+                changed = True
+        if not task.on_kanban or task.kanban_position != task_index:
+            if task.kanban_position != task_index:
+                changed = True
+            _place_moved_card(task, target, task_index)
+        if entered:
+            _bump_memberships(board, [target])  # состав столбца изменился: столбец и доска — по одному
+        elif changed:
+            _bump_board(board)  # состав столбца не меняется, размещение изменилось
+        return task.pk, access, board.version, [(target, new_order)]
+
+    if own_source is not None:
+        # Переход между столбцами (валидная карточка или переходная запись со
+        # своим столбцом): исходный уплотняется, целевой принимает карточку.
+        source_cards = other_cards(own_source.pk)
+        target_cards = other_cards(target.pk)
+        if position is not None and (position < 0 or position > len(target_cards)):
+            raise ValidationError({"position": [f"Ожидается позиция от 0 до {len(target_cards)}"]})
+        index = len(target_cards) if position is None else position
+        _renumber_cards(source_cards)
+        new_target = target_cards[:index] + [task] + target_cards[index:]
+        task_index = _renumber_cards(new_target, skip=task)
+        _place_moved_card(task, target, task_index)
+        _bump_memberships(board, [own_source, target])  # оба столбца — на один, доска — один раз
+        return task.pk, access, board.version, [(own_source, source_cards), (target, new_target)]
+
+    # Вне доски / переходная запись без своего столбца (в т.ч. чужая ссылка):
+    # прямое помещение в конец выбранного столбца по инвариантам Г5. Чужой
+    # состав не уплотняется и его версии не меняются (Г5-03).
+    target_cards = other_cards(target.pk)
+    new_target = target_cards + [task]
+    task_index = _renumber_cards(new_target, skip=task)
+    _place_moved_card(task, target, task_index)
+    _bump_memberships(board, [target])
+    return task.pk, access, board.version, [(target, new_target)]

@@ -303,6 +303,11 @@ class SwaggerTests(IdempotencyTestBase):
             # этап Г4: настройка столбцов
             ("post", "/teams/{team_id}/kanban/columns/"), ("patch", "/teams/{team_id}/kanban/columns/{id}/"),
             ("post", "/teams/{team_id}/kanban/columns/{id}/move/"),
+            # этап Г6: перемещение карточки
+            ("post", "/teams/{team_id}/kanban/cards/{task_id}/move/"),
+            # этап Г7: предпросмотр и удаление столбца (§13.5)
+            ("get", "/teams/{team_id}/kanban/columns/{id}/deletion-preview/"),
+            ("delete", "/teams/{team_id}/kanban/columns/{id}/"),
         }
 
         self.assertEqual(set(self.operations()), expected)
@@ -353,6 +358,10 @@ class SwaggerTests(IdempotencyTestBase):
         self.assertIn("Idempotency-Key", [p["name"] for p in ops[("post", "/teams/{team_id}/kanban/columns/")]["parameters"]])
         for key in (("patch", "/teams/{team_id}/kanban/columns/{id}/"), ("post", "/teams/{team_id}/kanban/columns/{id}/move/")):
             self.assertNotIn("Idempotency-Key", [p["name"] for p in ops[key]["parameters"]])
+        card_move = ("post", "/teams/{team_id}/kanban/cards/{task_id}/move/")
+        self.assertIn("200", ops[card_move]["responses"])
+        self.assertIn("409", ops[card_move]["responses"])
+        self.assertIn("Idempotency-Key", [p["name"] for p in ops[card_move]["parameters"]])
 
 
 class KanbanColumnWriteContractTests(IdempotencyTestBase):
@@ -455,3 +464,59 @@ class KanbanColumnWriteContractTests(IdempotencyTestBase):
         assert_conforms(self, create_op["responses"]["201"]["schema"], created.data, "create")
         assert_conforms(self, patch_op["responses"]["200"]["schema"], patched.data, "patch")
         assert_conforms(self, move_op["responses"]["200"]["schema"], moved.data, "move")
+
+
+class KanbanCardMoveContractTests(IdempotencyTestBase):
+    """Форма ответа Г6 и `current` конфликта по схемам Swagger (контракт §13.3, §13.6)."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.make_admin()
+        self.board = ensure_board(get_v2_access(self.admin, TEAM_ID))
+        self.planned = KanbanColumn.objects.get(board=self.board, system_key="planned")
+        self.in_progress = KanbanColumn.objects.get(board=self.board, system_key="in_progress")
+        self.neighbor = self.make_subtask(self.block, title="Сосед")
+        BacklogSubtask.objects.filter(pk=self.neighbor.pk).update(
+            on_kanban=True, kanban_column=self.planned, kanban_position=0
+        )
+        self.card = self.make_subtask(self.block, title="Карточка")
+        BacklogSubtask.objects.filter(pk=self.card.pk).update(
+            on_kanban=True, kanban_column=self.in_progress, kanban_position=0
+        )
+        self.card.refresh_from_db()
+
+    def send_move(self, body):
+        self.client.force_authenticate(self.admin)
+        return self.client.post(
+            f"{BASE}/teams/{TEAM_ID}/kanban/cards/{self.card.id}/move/", body, format="json"
+        )
+
+    def test_swagger_card_move_schema_matches_actual_response_and_conflict(self):
+        swagger = self.client.get("/swagger.json")
+        op = swagger.json()["paths"][
+            "/planner/v2/teams/{team_id}/kanban/cards/{task_id}/move/"
+        ]["post"]
+        response_schema = op["responses"]["200"]["schema"]
+        task_schema = response_schema["properties"]["task"]
+
+        # Переход между столбцами: в ответе исходный, затем целевой.
+        moved = self.send_move({"column_id": self.planned.id, "version": 1, "board_version": 1, "position": 0})
+        self.assertEqual(swagger.status_code, 200)
+        self.assertEqual(moved.status_code, 200, moved.data)
+        self.assertEqual([item["id"] for item in moved.data["columns"]],
+                         [self.in_progress.id, self.planned.id])
+        assert_conforms(self, response_schema, moved.data, "move")
+
+        # Перестановка внутри столбца: один столбец, тот же контракт.
+        reordered = self.send_move({"column_id": self.planned.id, "version": 2, "board_version": 2, "position": 1})
+        self.assertEqual(reordered.status_code, 200, reordered.data)
+        self.assertEqual([item["id"] for item in reordered.data["columns"]], [self.planned.id])
+        assert_conforms(self, response_schema, reordered.data, "reorder")
+
+        # Конфликт: `current` содержит задачу по контракту и версию доски.
+        stale = self.send_move({"column_id": self.in_progress.id, "version": 2, "board_version": 3})
+        self.assertEqual((stale.status_code, stale.data["code"]), (409, "version_conflict"))
+        self.assertEqual(list(stale.data), ["code", "message", "fields", "current"])
+        self.assertEqual(list(stale.data["current"]), ["task", "board_version"])
+        assert_conforms(self, task_schema, stale.data["current"]["task"], "conflict.task")
+        self.assertEqual(stale.data["current"]["board_version"], 3)

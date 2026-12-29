@@ -6,7 +6,7 @@ from rest_framework import status
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
-from planner.models import BacklogStage, BacklogSubtask, BacklogTask, BacklogWorkItem
+from planner.models import BacklogStage, BacklogSubtask, BacklogTask, BacklogWorkItem, KanbanBoard
 
 from . import selectors, services
 from .access import V2Access, get_v2_access
@@ -15,6 +15,7 @@ from .filters import parse_board_filters, parse_tree_filters
 from .idempotency import run_idempotent
 from .inputs import (
     BlockInput,
+    CardMoveInput,
     ColumnCreateInput,
     ColumnMoveInput,
     ColumnUpdateInput,
@@ -32,16 +33,23 @@ from .inputs import (
 from .kanban import load_board
 from .schema import (
     BOARD_RESPONSE,
+    CARD_MOVE_RESPONSE,
+    COLUMN_DELETE_RESPONSE,
     COLUMN_MOVE_RESPONSE,
     COLUMN_WRITE_RESPONSE,
+    DELETION_PREVIEW_RESPONSE,
     KANBAN_FILTERS,
+    MEMBERSHIP_VERSION,
     TREE_FILTERS,
+    CONFIRM,
     VERSION,
     document,
 )
 from .serializers import (
     block_payload,
     board_payload,
+    cards_move_payload,
+    column_delete_payload,
     column_write_payload,
     columns_move_payload,
     stage_payload,
@@ -93,7 +101,9 @@ class ConflictAwareView(V2APIView):
     represent = None
 
     def handle_exception(self, exc):
-        if isinstance(exc, services.VersionConflict) and self.access is not None:
+        if isinstance(exc, services.VersionConflict) and self.access is not None and not exc.extra:
+            # `extra` уже заполнен сервисом (например, данные запрошенной работы,
+            # снятые под блокировками) — представление их не подменяет.
             exc.extra = {"current": self.represent(exc.obj.pk, self.access, self.request.user)}
         return super().handle_exception(exc)
 
@@ -156,6 +166,8 @@ class ColumnCreateView(V2APIView):
 
 @document("patch", summary="Переименовать или перекрасить столбец", body=ColumnUpdateInput,
           response=COLUMN_WRITE_RESPONSE)
+@document("delete", summary="Удалить пользовательский столбец (с задачами — с ?confirm=true)", ok=200,
+          params=[VERSION, MEMBERSHIP_VERSION, CONFIRM], response=COLUMN_DELETE_RESPONSE)
 class ColumnView(V2APIView):
     def patch(self, request, team_id, pk):
         access = require_column_manager(request, team_id)
@@ -165,6 +177,13 @@ class ColumnView(V2APIView):
         )
         column, board_version = services.update_column(access, request.user, pk, data)
         return Response(column_write_payload(column, board_version))
+
+    def delete(self, request, team_id, pk):
+        # Право (403) проверяется до разбора query-параметров (ТЗ Г7 §1);
+        # защита системного столбца и состав — внутри сервиса, после блокировок.
+        access = require_column_manager(request, team_id)
+        result = services.delete_column(access, request.user, pk, request.query_params)
+        return Response(column_delete_payload(result))
 
 
 @document("post", summary="Переставить столбец доски", body=ColumnMoveInput,
@@ -178,6 +197,13 @@ class ColumnMoveView(V2APIView):
         )
         columns, board_version = services.move_column(access, request.user, pk, data)
         return Response(columns_move_payload(columns, board_version))
+
+
+@document("get", summary="Предпросмотр удаления столбца: состав и право", response=DELETION_PREVIEW_RESPONSE)
+class ColumnDeletionPreviewView(V2APIView):
+    def get(self, request, team_id, pk):
+        access = require_access(request.user, team_id)
+        return Response(services.column_deletion_preview(access, request.user, pk))
 
 
 # --- создание --------------------------------------------------------------------
@@ -333,6 +359,62 @@ class TaskCompleteView(ConflictAwareView):
             return Response(body)
 
         return run_idempotent(request, complete, recheck)
+
+
+def represent_card_move_conflict(pk, access, user):
+    """Актуальное состояние для `current` конфликта карточки: задача и версия доски."""
+    node = selectors.load_task(pk)[0]
+    board_version = (
+        KanbanBoard.objects.filter(team_id=access.team_id).values_list("version", flat=True).first()
+    )
+    return {"task": task_payload(node, access, user), "board_version": board_version}
+
+
+@document("post", summary="Переместить карточку на доске", body=CardMoveInput, idempotent=True,
+          response=CARD_MOVE_RESPONSE)
+class CardMoveView(ConflictAwareView):
+    """Перенос/перестановка карточки (ТЗ Г6); ответ собирается под блокировками."""
+
+    represent = staticmethod(represent_card_move_conflict)
+
+    def post(self, request, team_id, task_id):
+        access = require_access(request.user, team_id)
+        task = find(BacklogSubtask, task_id)
+        if task.team_id != team_id:
+            raise Http404  # чужая задача не отличается от несуществующей
+        if not access.can_edit:
+            raise PermissionDenied()
+        self.access = access
+
+        def recheck():
+            # Перед выдачей сохранённого повтора: задача, доступ и право перечитываются.
+            fresh_task = BacklogSubtask.objects.filter(pk=task_id, team_id=team_id).first()
+            if fresh_task is None:
+                raise Http404
+            fresh_access = require_access(request.user, team_id)
+            if not fresh_access.can_edit:
+                raise PermissionDenied()
+
+        def move():
+            data = parse_input(CardMoveInput, request.data, strict=True)
+            with transaction.atomic():
+                moved_id, fresh_access, board_version, columns = services.move_card(
+                    access, request.user, task_id, data
+                )
+                body = cards_move_payload(
+                    represent_task(moved_id, fresh_access, request.user), board_version, columns
+                )
+            return Response(body)
+
+        return run_idempotent(request, move, recheck)
+
+    def handle_exception(self, exc):
+        if isinstance(exc, services.VersionConflict):
+            access = getattr(exc, "access", None) or self.access
+            if access is not None:
+                exc.extra = {"current": self.represent(exc.obj.pk, access, self.request.user)}
+            return V2APIView.handle_exception(self, exc)
+        return super().handle_exception(exc)
 
 
 class MoveView(ConflictAwareView):

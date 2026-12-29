@@ -9,7 +9,8 @@ ERRORS = {
     401: "unauthenticated",
     403: "forbidden",
     404: "not_found",
-    409: "version_conflict, not_empty, parent_completed, idempotency_conflict",
+    409: "version_conflict, not_empty, parent_completed, idempotency_conflict, "
+         "protected_column, confirmation_required, column_contents_changed, invalid_state",
     500: "server_error",
 }
 
@@ -145,6 +146,107 @@ COLUMN_MOVE_RESPONSE = openapi.Schema(
     properties={
         "columns": openapi.Schema(type=openapi.TYPE_ARRAY, items=_COLUMN_ORDER),
         "board_version": openapi.Schema(type=openapi.TYPE_INTEGER),
+    },
+)
+
+DELETION_PREVIEW_RESPONSE = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    required=["column_id", "version", "membership_version", "task_count", "work_count", "can_delete"],
+    properties={
+        "column_id": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "version": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "membership_version": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "task_count": openapi.Schema(type=openapi.TYPE_INTEGER, description="полный состав, без фильтров"),
+        "work_count": openapi.Schema(type=openapi.TYPE_INTEGER, description="работы всех задач столбца"),
+        "can_delete": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+    },
+)
+
+COLUMN_DELETE_RESPONSE = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    required=["deleted_column_id", "deleted_tasks", "deleted_work_items", "board_version"],
+    properties={
+        "deleted_column_id": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "deleted_tasks": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "deleted_work_items": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "board_version": openapi.Schema(type=openapi.TYPE_INTEGER),
+    },
+)
+
+MEMBERSHIP_VERSION = openapi.Parameter(
+    "membership_version",
+    openapi.IN_QUERY,
+    description="Версия состава карточек столбца на момент предпросмотра",
+    type=openapi.TYPE_INTEGER,
+    required=True,
+)
+CONFIRM = openapi.Parameter(
+    "confirm",
+    openapi.IN_QUERY,
+    description="`true` — удалить непустой столбец вместе с задачами, работами и комментариями",
+    type=openapi.TYPE_STRING,
+)
+
+_TASK = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    required=["id", "team_id", "block_id", "version", "position", "title", "description", "executor",
+              "start_date", "end_date", "on_kanban", "column_id", "kanban_position", "status",
+              "work_items_done", "work_items_total", "permissions"],
+    properties={
+        "id": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "team_id": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "block_id": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "version": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "position": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "title": openapi.Schema(type=openapi.TYPE_STRING),
+        "description": openapi.Schema(type=openapi.TYPE_STRING),
+        "executor": openapi.Schema(type=openapi.TYPE_OBJECT, x_nullable=True,
+                                   properties=_USER_REF.properties, required=_USER_REF.required),
+        "start_date": openapi.Schema(type=openapi.TYPE_STRING, format=openapi.FORMAT_DATE, x_nullable=True),
+        "end_date": openapi.Schema(type=openapi.TYPE_STRING, format=openapi.FORMAT_DATE, x_nullable=True),
+        "on_kanban": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+        "column_id": openapi.Schema(type=openapi.TYPE_INTEGER, x_nullable=True),
+        "kanban_position": openapi.Schema(type=openapi.TYPE_INTEGER, x_nullable=True),
+        "status": _STATUS,
+        "work_items_done": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "work_items_total": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "permissions": openapi.Schema(
+            type=openapi.TYPE_OBJECT, required=["can_edit", "can_delete", "can_complete"],
+            properties={
+                "can_edit": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+                "can_delete": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+                "can_complete": openapi.Schema(type=openapi.TYPE_BOOLEAN),
+            },
+        ),
+    },
+)
+
+_CARD_MOVE_ITEM = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    required=["id", "position", "version"],
+    properties={
+        "id": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "position": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "version": openapi.Schema(type=openapi.TYPE_INTEGER),
+    },
+)
+
+_MOVED_COLUMN = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    required=["id", "cards"],
+    properties={
+        "id": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "cards": openapi.Schema(type=openapi.TYPE_ARRAY, items=_CARD_MOVE_ITEM),
+    },
+)
+
+CARD_MOVE_RESPONSE = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    required=["task", "board_version", "columns"],
+    properties={
+        "task": _TASK,
+        "board_version": openapi.Schema(type=openapi.TYPE_INTEGER),
+        "columns": openapi.Schema(type=openapi.TYPE_ARRAY, items=_MOVED_COLUMN),
     },
 )
 

@@ -14,6 +14,7 @@ from rest_framework import status as http_status
 from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 
 from .access import TeamAccess, can_complete_subtask, can_complete_task, can_delete, team_member_ids
+from planner import kanban_sync
 from .inputs import DATE_ORDER_ERROR
 from .models import (
     BacklogComment,
@@ -256,10 +257,27 @@ def update_subtask(access: TeamAccess, subtask_id: int, data) -> BacklogSubtask:
 
 @transaction.atomic
 def complete_subtask(access: TeamAccess, user, subtask_id: int) -> BacklogSubtask:
+    board, column = kanban_sync.lock_placement(access.team_id, _placement_column_id(subtask_id))
     subtask = _locked(BacklogSubtask.objects.select_for_update(of=("self",)).select_related("task"), subtask_id)
     if not can_complete_subtask(access, user, subtask):
         raise PermissionDenied("Подзадачу завершает ответственный задачи или куратор команды.")
+    # Завершённая карточка уходит с доски: снимаем размещение, уплотняем столбец
+    # и повышаем версии состава — прежнее подтверждение удаления столбца
+    # становится недействительным (ТЗ Г7 §2, Г7-ревью №4).
+    if subtask.status != BacklogStatus.DONE:
+        column = kanban_sync.drop_card_placement(board, subtask)
+        if column is not None:
+            kanban_sync.bump_membership(column)
     return _complete(subtask)
+
+
+def _placement_column_id(subtask_id: int):
+    """Столбец размещения подзадачи для блокировок (снимок до захвата)."""
+    return (
+        BacklogSubtask.objects.filter(pk=subtask_id)
+        .values_list("kanban_column_id", flat=True)
+        .first()
+    )
 
 
 @transaction.atomic
@@ -286,14 +304,26 @@ def _require_review(obj):
 # --- работы (чек-лист подзадачи) ----------------------------------------------------
 
 
+@transaction.atomic
 def create_work_item(user, subtask: BacklogSubtask, data) -> BacklogWorkItem:
-    return BacklogWorkItem.objects.create(
+    # Состав работ карточки — часть сверяемого состава её столбца (ТЗ Г7 §2):
+    # столбец захватывается до задачи и составных строк, membership_version растёт.
+    column = kanban_sync.lock_column_for_composition(subtask.team_id, subtask.kanban_column_id)
+    subtask = _locked(BacklogSubtask.objects.select_for_update(), subtask.pk)
+    if subtask.kanban_column_id != (column.pk if column is not None else None):
+        # Задачу перенесли на доску (или сняли с неё) между чтением и захватом:
+        # безопасный отказ без частичных записей — клиент повторит запрос.
+        raise Conflict({"detail": "Размещение задачи изменилось. Повторите запрос."})
+    work = BacklogWorkItem.objects.create(
         subtask=subtask,
         title=data["title"],
         due_date=data.get("due_date"),
         position=_next_position(BacklogWorkItem.objects.filter(subtask=subtask)),
         created_by=user,
     )
+    if column is not None:  # столбец уже ограничен доской команды задачи (Г5-03)
+        kanban_sync.bump_membership(column)
+    return work
 
 
 @transaction.atomic
@@ -329,7 +359,11 @@ def delete_object(access: TeamAccess, user, obj, confirm: bool):
     """Удаление с проверкой прав; если есть дочерние объекты — только с подтверждением (BL-22).
 
     Объект блокируется, поэтому пользователь подтверждает ровно то, что будет удалено.
+    Состав столбцов Канбана синхронизируется с v2 (ТЗ Г7 §2): блокировки берутся
+    в порядке v2 (доска → столбцы → задачи → работы) до удаления, уплотнение
+    и версии состава — после, по фактическому размещению (Г7-ревью №3).
     """
+    board, pre_columns = _kanban_removal_guard(obj)
     obj = _locked(type(obj).objects.select_for_update(), obj.pk)
     if not can_delete(access, user, obj):
         raise PermissionDenied("Удалять можно только созданное вами; куратор удаляет всё в своей команде.")
@@ -341,7 +375,90 @@ def delete_object(access: TeamAccess, user, obj, confirm: bool):
                 "children": children,
             }
         )
+    if isinstance(obj, BacklogWorkItem):
+        # Фактическое размещение после ожидания блокировок: карточка могла
+        # перейти в другой столбец, пока захватывались блокировки.
+        subtask = _locked(BacklogSubtask.objects.select_for_update(), obj.subtask_id)
+        column = kanban_sync.lock_column(board, subtask.kanban_column_id) if board is not None else None
+        obj.delete()
+        if column is not None:  # состав работ столбца, где карточка реально была
+            kanban_sync.bump_membership(column)
+        return
+    removed = _removal_subtasks(obj)
+    # Фактическое размещение после ожидания блокировок (Г7-ревью №3):
+    # карточка могла перейти в другой столбец, пока захватывались блокировки;
+    # снимок до блокировок для синхронизации не используется.
+    placement = dict(
+        BacklogSubtask.objects.filter(pk__in=[row.pk for row in removed])
+        .values_list("pk", "kanban_column_id")
+    )
+    columns = _lock_actual_columns(board, pre_columns, {pid for pid in placement.values() if pid is not None})
     obj.delete()
+    if not columns:
+        return
+    removed_ids = set(placement)
+    affected = {}
+    for column in columns:
+        remaining = [
+            card for card in kanban_sync.capture_column_cards(column, access.team_id)
+            if card.pk not in removed_ids
+        ]
+        affected[column] = remaining
+    kanban_sync.sync_removed_cards(board, affected)
+
+
+def _kanban_removal_guard(obj):
+    """Захват доски и предварительных столбцов перед удалением (ТЗ Г7 §2).
+
+    Возвращает (доска или None, {id столбца: столбец}). Блокировки берутся
+    в порядке v2 (доска → столбцы) до блокировки самого объекта, чтобы не
+    создать цикл с переносом карточки: он держит столбцы и ждёт задачи и
+    родительские блоки. Фактические столбцы пересчитываются после ожидания —
+    см. `_lock_actual_columns`.
+    """
+    if isinstance(obj, BacklogWorkItem):
+        board, column = kanban_sync.lock_placement(obj.subtask.team_id, obj.subtask.kanban_column_id)
+        return board, {} if column is None else {column.pk: column}
+    board = None
+    pre_columns = {}
+    for subtask in _removal_subtasks(obj):
+        if subtask.kanban_column_id is None or subtask.kanban_column_id in pre_columns:
+            continue
+        if board is None:
+            board, column = kanban_sync.lock_placement(subtask.team_id, subtask.kanban_column_id)
+        else:
+            column = kanban_sync.lock_column(board, subtask.kanban_column_id)
+        if column is not None:
+            pre_columns[column.pk] = column
+    return board, pre_columns
+
+
+def _removal_subtasks(obj):
+    """Карточки, которые каскадно удалит операция (снимок до блокировок)."""
+    if isinstance(obj, BacklogSubtask):
+        return [obj]
+    if isinstance(obj, BacklogTask):
+        return list(BacklogSubtask.objects.filter(task=obj))
+    if isinstance(obj, BacklogStage):
+        return list(BacklogSubtask.objects.filter(task__stage=obj))
+    return []
+
+
+def _lock_actual_columns(board, pre_columns, column_ids):
+    """Столбцы фактического размещения удаляемых карточек (после ожидания).
+
+    Предварительно захваченные столбцы остаются заблокированными; новые —
+    захватываются в том же порядке (доска уже удерживается).
+    """
+    columns = dict(pre_columns or {})
+    for column_id in column_ids:
+        if column_id in columns:
+            continue
+        column = kanban_sync.lock_column(board, column_id) if board is not None else None
+        if column is not None:
+            columns[column.pk] = column
+    # Порядок синхронизации — по PK, единый с захватом столбцов в v2.
+    return [columns[pk] for pk in sorted(columns)]
 
 
 # --- комментарии -------------------------------------------------------------------

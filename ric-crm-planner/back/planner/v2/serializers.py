@@ -167,3 +167,45 @@ def columns_move_payload(columns, board_version: int) -> dict:
         "columns": [{"id": item.id, "position": item.position, "version": item.version} for item in columns],
         "board_version": board_version,
     }
+
+
+def cards_move_payload(task: dict, board_version: int, columns) -> dict:
+    """Ответ перемещения карточки (ТЗ Г6 §1): актуальная задача, версия доски и
+    затронутые столбцы с полным итоговым списком карточек `{id, position, version}`.
+    `columns` — пары `(KanbanColumn, [BacklogSubtask])` в итоговом порядке."""
+    return {
+        "task": task,
+        "board_version": board_version,
+        "columns": [
+            {
+                "id": column.pk,
+                "cards": [
+                    {"id": card.pk, "position": card.kanban_position, "version": card.version}
+                    for card in cards
+                ],
+            }
+            for column, cards in columns
+        ],
+    }
+
+
+def column_deletion_preview_payload(preview: dict) -> dict:
+    """Ответ предпросмотра удаления столбца (ТЗ Г7 §1; контракт §13.5.1)."""
+    return {
+        "column_id": preview["column_id"],
+        "version": preview["version"],
+        "membership_version": preview["membership_version"],
+        "task_count": preview["task_count"],
+        "work_count": preview["work_count"],
+        "can_delete": preview["can_delete"],
+    }
+
+
+def column_delete_payload(result: dict) -> dict:
+    """Ответ удаления столбца (ТЗ Г7 §1; контракт §13.5.4) — из фактического результата транзакции."""
+    return {
+        "deleted_column_id": result["deleted_column_id"],
+        "deleted_tasks": result["deleted_tasks"],
+        "deleted_work_items": result["deleted_work_items"],
+        "board_version": result["board_version"],
+    }

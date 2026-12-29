@@ -121,6 +121,15 @@ class ColumnMoveInput(serializers.Serializer):
     board_version = VersionField(required=False)
 
 
+class CardMoveInput(serializers.Serializer):
+    """Перемещение карточки (ТЗ Г6 §1): столбец обязателен, позиция опциональна; диапазон — в services."""
+
+    column_id = serializers.IntegerField()
+    position = PositionField(required=False)
+    version = VersionField()
+    board_version = VersionField()
+
+
 def require_object(data) -> None:
     """Тело запроса — JSON-объект; иначе 400 (раньше любого обращения к его полям)."""
     if not isinstance(data, Mapping):
@@ -166,7 +175,18 @@ def parse_version(params, *, query=False, name="version") -> int:
         raise ValidationError({name: [VERSION_MESSAGE]}) from None
 
 
+def parse_column_delete_query(params) -> dict:
+    """Query-параметры удаления столбца (ТЗ Г7 §1; контракт §13.5.3): версии
+    столбца и состава обязательны; `confirm` — явная строка `true`, иное
+    значение (включая отсутствие) подтверждением не считается."""
+    return {
+        "version": parse_version(params, query=True),
+        "membership_version": parse_version(params, query=True, name="membership_version"),
+        "confirm": params.get("confirm") == "true",
+    }
+
+
 # Имена этих классов совпадают с классами старого API бэклога; без своего ref_name Swagger не строится.
 for _input in (StageInput, BlockInput, TaskInput, TaskUpdateInput, WorkItemInput, WorkItemUpdateInput,
-               VersionInput, MoveInput, ColumnCreateInput, ColumnUpdateInput, ColumnMoveInput):
+               VersionInput, MoveInput, ColumnCreateInput, ColumnUpdateInput, ColumnMoveInput, CardMoveInput):
     _input.Meta = type("Meta", (), {"ref_name": f"V2{_input.__name__}"})
